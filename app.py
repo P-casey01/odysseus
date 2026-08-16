@@ -204,6 +204,8 @@ if AUTH_ENABLED:
         "/api/auth/setup",
         "/api/auth/signup",
         "/api/auth/login",
+        "/api/auth/supabase-login",
+        "/api/auth/supabase-status",
         "/api/auth/logout",
         "/api/auth/status",
         "/api/auth/features",
@@ -313,6 +315,10 @@ if AUTH_ENABLED:
                 return await call_next(request)
             if _is_auth_exempt(path):
                 return await call_next(request)
+            # If an earlier middleware (e.g. SupabaseAuthMiddleware) already
+            # authenticated this request, honor it and skip cookie/token checks.
+            if getattr(request.state, 'current_user', None) and getattr(request.state, 'supabase_auth', False):
+                return await call_next(request)
             # In-process internal-tool token bypass. Used by the agent
             # tool layer when it HTTP-loopbacks to admin-gated routes
             # (no admin cookie available in that context). Restricted to
@@ -418,6 +424,19 @@ if AUTH_ENABLED:
     logger.info("Auth middleware enabled (AUTH_ENABLED=true)")
 else:
     logger.info("Auth middleware disabled (set AUTH_ENABLED=true to enable)")
+
+# ========= SUPABASE AUTH MIDDLEWARE =========
+# Sits ABOVE AuthMiddleware in the stack (added after, so it runs first)
+# to intercept Supabase JWTs before the cookie/session check.
+try:
+    from core.supabase_auth import SupabaseAuthMiddleware, SUPABASE_AUTH_ENABLED
+    if SUPABASE_AUTH_ENABLED:
+        app.add_middleware(SupabaseAuthMiddleware, auth_manager=auth_manager)
+        logger.info("Supabase auth middleware enabled")
+    else:
+        logger.info("Supabase auth middleware disabled (set SUPABASE_JWT_SECRET + SUPABASE_URL to enable)")
+except Exception as e:
+    logger.warning(f"Supabase auth middleware not loaded: {e}")
 
 # ========= STATIC FILES =========
 os.makedirs(STATIC_DIR, exist_ok=True)

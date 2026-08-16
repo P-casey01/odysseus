@@ -165,6 +165,101 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         response.set_cookie(**cookie_kwargs)
         return {"ok": True, "username": username}
 
+    @router.post("/supabase-login")
+    async def supabase_login(request: Request, response: Response):
+        """Login via Supabase Auth. Accepts email + password, authenticates against
+        the Supabase Auth API, and sets the sb-access-token cookie so the
+        SupabaseAuthMiddleware picks it up on subsequent requests."""
+        if not _login_limiter.check(request.client.host):
+            raise HTTPException(429, "Too many requests — try again later")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "Invalid JSON body")
+        email = (body.get("email") or "").strip().lower()
+        password = body.get("password") or ""
+        if not email or not password:
+            raise HTTPException(400, "Email and password are required")
+
+        import httpx as _httpx
+        supabase_url = os.getenv("SUPABASE_URL", "")
+        anon_key = os.getenv("SUPABASE_ANON_KEY", "")
+        if not supabase_url or not anon_key:
+            raise HTTPException(500, "Supabase auth not configured")
+
+        try:
+            r = await asyncio.to_thread(
+                lambda: _httpx.post(
+                    f"{supabase_url}/auth/v1/token?grant_type=password",
+                    headers={"apikey": anon_key, "Content-Type": "application/json"},
+                    json={"email": email, "password": password},
+                    timeout=10.0,
+                )
+            )
+        except Exception as e:
+            logger.warning(f"Supabase auth request failed: {e}")
+            raise HTTPException(502, "Supabase auth service unavailable")
+
+        if r.status_code != 200:
+            try:
+                err = r.json()
+                msg = err.get("msg") or err.get("error_description") or err.get("error") or "Invalid credentials"
+            except Exception:
+                msg = "Invalid credentials"
+            raise HTTPException(401, msg)
+
+        data = r.json()
+        access_token = data.get("access_token")
+        if not access_token:
+            raise HTTPException(500, "No access token returned")
+
+        # Set the Supabase access token cookie — SupabaseAuthMiddleware will
+        # validate it on subsequent requests.
+        cookie_kwargs = dict(
+            key="sb-access-token",
+            value=access_token,
+            httponly=True,
+            samesite="lax",
+            secure=os.getenv("SECURE_COOKIES", "false").lower() == "true",
+            path="/",
+        )
+        expires_in = data.get("expires_in", 3600)
+        if body.get("remember", True):
+            cookie_kwargs["max_age"] = expires_in
+        response.set_cookie(**cookie_kwargs)
+
+        # Also set refresh token cookie for token refresh
+        refresh_token = data.get("refresh_token")
+        if refresh_token:
+            response.set_cookie(
+                key="sb-refresh-token",
+                value=refresh_token,
+                httponly=True,
+                samesite="lax",
+                secure=os.getenv("SECURE_COOKIES", "false").lower() == "true",
+                path="/",
+                max_age=60 * 60 * 24 * 7,  # 7 days
+            )
+
+        # Determine the Odysseus username from the Supabase user
+        user_data = data.get("user", {})
+        supabase_id = user_data.get("id", "")
+        user_email = user_data.get("email", email)
+        # Check if user already mapped
+        from core.supabase_auth import _find_user_by_supabase_id, _email_to_username, _ensure_odysseus_user
+        username = _find_user_by_supabase_id(auth_manager, supabase_id)
+        if not username:
+            username = _email_to_username(user_email)
+            username = await asyncio.to_thread(_ensure_odysseus_user, auth_manager, username, user_email, supabase_id)
+
+        return {"ok": True, "username": username, "auth_provider": "supabase"}
+
+    @router.get("/supabase-status")
+    async def supabase_status():
+        """Check if Supabase auth integration is configured."""
+        from core.supabase_auth import SUPABASE_AUTH_ENABLED
+        return {"enabled": SUPABASE_AUTH_ENABLED}
+
     @router.post("/logout")
     async def logout(request: Request, response: Response):
         token = request.cookies.get(SESSION_COOKIE)
